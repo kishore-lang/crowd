@@ -1,10 +1,16 @@
 import os
 
-from flask import Flask, render_template, request, redirect, url_for, Response, jsonify
+from flask import Flask, render_template, request, redirect, url_for, Response, jsonify, send_file
 from flask_cors import CORS
 from camera_p2pnet import VideoCamera as VideoCameraP2PNet
 from inferenceP2PNet import get_prediction as get_prediction_p2pnet
-
+import mysql.connector
+from reportlab.lib.pagesizes import letter
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib import colors
+import io
+from datetime import datetime
 
 from threading import Thread, Event
 from collections import deque
@@ -44,7 +50,12 @@ VIDEO_SOURCES = {
 }
 
 _metrics_history = deque(maxlen=600) 
-
+db_config = {
+    'host': 'localhost',
+    'user': 'root',
+    'password': 'root',
+    'database': 'crowd_management'
+}
 
 def _get_p2pnet_camera(source: str = "webcam"):
     global _cameras, _current_source
@@ -241,6 +252,132 @@ def api_gps_get():
         'gps': gps_state.get_latest(),
     })
   
+@app.route('/api/live-metrics', methods=['GET'])
+def get_live_metrics():
+    try:
+        connection = mysql.connector.connect(**db_config)
+        cursor = connection.cursor(dictionary=True)
+        query = """
+            SELECT id, timestamp, count, density, velocity, risk_score, risk_level, fps
+            FROM metrics
+            ORDER BY id DESC
+            LIMIT 20
+        """
+        cursor.execute(query)
+        rows = cursor.fetchall()
+        return jsonify({'success': True, 'data': rows})
+    except mysql.connector.Error as err:
+        return jsonify({'success': False, 'error': str(err)})
+    finally:
+        if 'cursor' in locals():
+            cursor.close()
+        if 'connection' in locals() and connection.is_connected():
+            connection.close()
+
+@app.route('/download-full-report', methods=['GET'])
+def download_full_report():
+    try:
+        connection = mysql.connector.connect(**db_config)
+        cursor = connection.cursor(dictionary=True)
+
+        # Fetch metrics data
+        cursor.execute("SELECT * FROM metrics ORDER BY id DESC LIMIT 50")
+        metrics_data = cursor.fetchall()
+
+        # Fetch incidents data
+        cursor.execute("SELECT * FROM incidents WHERE risk_level = 'CRITICAL'")
+        incidents_data = cursor.fetchall()
+
+        # Generate PDF
+        buffer = io.BytesIO()
+        doc = SimpleDocTemplate(buffer, pagesize=letter)
+        styles = getSampleStyleSheet()
+        elements = []
+
+        # Title
+        title = Paragraph("Crowd Monitoring Officer Report", styles['Title'])
+        elements.append(title)
+        elements.append(Spacer(1, 12))
+
+        # Generated Date & Time
+        generated_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        elements.append(Paragraph(f"Generated on: {generated_time}", styles['Normal']))
+        elements.append(Spacer(1, 12))
+
+        # Summary Section
+        total_records = len(metrics_data)
+        total_critical_alerts = len(incidents_data)
+        highest_crowd_count = max([row['count'] for row in metrics_data], default=0)
+        avg_density = sum([row['density'] for row in metrics_data]) / total_records if total_records > 0 else 0
+        risk_summary = {"LOW": 0, "WARNING": 0, "CRITICAL": 0}
+        for row in metrics_data:
+            risk_summary[row['risk_level']] += 1
+
+        summary = [
+            f"Total Records: {total_records}",
+            f"Total Critical Alerts: {total_critical_alerts}",
+            f"Highest Crowd Count: {highest_crowd_count}",
+            f"Average Density: {avg_density:.2f}",
+            f"Risk Level Summary: LOW={risk_summary['LOW']}, WARNING={risk_summary['WARNING']}, CRITICAL={risk_summary['CRITICAL']}"
+        ]
+        for line in summary:
+            elements.append(Paragraph(line, styles['Normal']))
+        elements.append(Spacer(1, 12))
+
+        # Metrics Table
+        if metrics_data:
+            table_data = [["Timestamp", "Count", "Density", "Risk Score", "Risk Level"]]
+            for row in metrics_data:
+                table_data.append([row['timestamp'], row['count'], row['density'], row['risk_score'], row['risk_level']])
+
+            table = Table(table_data, hAlign='LEFT')
+            table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('GRID', (0, 0), (-1, -1), 0.5, colors.black),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
+            ]))
+            elements.append(table)
+            elements.append(Spacer(1, 12))
+        else:
+            elements.append(Paragraph("No metrics data available.", styles['Normal']))
+
+        # Incidents Section
+        elements.append(Paragraph("Critical Incidents:", styles['Heading2']))
+        if incidents_data:
+            for incident in incidents_data:
+                elements.append(Paragraph(f"Timestamp: {incident['timestamp']}", styles['Normal']))
+                elements.append(Paragraph(f"Count: {incident['count']}", styles['Normal']))
+                elements.append(Paragraph(f"Risk Score: {incident['risk_score']}", styles['Normal']))
+                elements.append(Paragraph(f"Details: {incident['details']}", styles['Normal']))
+                if incident['snapshot_path']:
+                    try:
+                        img = Image(incident['snapshot_path'])
+                        img._restrictSize(400, 300)
+                        elements.append(img)
+                        elements.append(Paragraph("Snapshot", styles['Italic']))
+                    except Exception as e:
+                        elements.append(Paragraph("Error loading image.", styles['Normal']))
+                elements.append(Spacer(1, 12))
+        else:
+            elements.append(Paragraph("No critical incidents available.", styles['Normal']))
+
+        # Build PDF
+        doc.build(elements)
+        buffer.seek(0)
+
+        return send_file(buffer, as_attachment=True, download_name=f"crowd_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf", mimetype='application/pdf')
+
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)})
+    finally:
+        if 'cursor' in locals():
+            cursor.close()
+        if 'connection' in locals() and connection.is_connected():
+            connection.close())
+
 if __name__ == '__main__':
     #app.run(debug=True, host='0.0.0.0', port=int(os.environ.get('PORT', 8080)))
     app.run(threaded=True,host='0.0.0.0', port=int(os.environ.get('PORT', 8080)))
